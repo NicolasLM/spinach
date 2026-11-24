@@ -42,6 +42,7 @@ dependencies = [
 tests = [
     "pytest",
     "pytest-cov",
+    "pytest-env",
     "pytest-threadleak",
     "pycodestyle",
     "flask",
@@ -76,6 +77,9 @@ include = ["spinach/*"]
 
 [tool.pytest.ini_options]
 threadleak = true
+env = [
+    "D:SPINACH_TEST_POSTGRES_DSN=postgresql://postgres@127.0.0.1:5432/spinach",
+]
 
 [tool.hatch.version]
 source = "vcs"

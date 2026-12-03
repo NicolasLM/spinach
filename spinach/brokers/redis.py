@@ -359,7 +359,7 @@ class RedisBroker(Broker):
         if not rv:
             return None
 
-        now = self.start_at()
+        now = self.start_at().timestamp()
         next_event_time = rv[0][1]
         if next_event_time < now:
             return 0

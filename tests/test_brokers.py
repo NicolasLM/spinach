@@ -147,6 +147,31 @@ def test_no_periodic_tasks(broker):
     assert broker.inspect_periodic_tasks() == []
 
 
+def test_next_future_periodic_delta_no_tasks(broker):
+    broker.register_periodic_tasks([])
+    assert broker.next_future_periodic_delta is None
+
+
+def test_next_future_periodic_delta_future_task(broker, patch_now):
+    broker.register_periodic_tasks([
+        Task(print, 'foo', 'q1', 0, timedelta(seconds=60))
+    ])
+    delta = broker.next_future_periodic_delta
+    assert 59 < delta <= 61
+
+
+def test_next_future_periodic_delta_overdue_task(broker, patch_now):
+    broker.register_periodic_tasks([
+        Task(print, 'foo', 'q1', 0, timedelta(seconds=10))
+    ])
+    # NOTE(nic): patch out all the various means of getting `now` between
+    #  the various brokers.  The fact that each broker has a bespoke means
+    #  of figuring this out will remain unremarked upon for now.
+    set_now(get_now() + timedelta(seconds=20))
+    with patch("time.monotonic", return_value=0xFFFFFFFF):
+        assert broker.next_future_periodic_delta == 0
+
+
 def test_periodic_tasks(broker):
     tasks = [
         Task(print, 'foo', 'q1', 0, timedelta(seconds=5)),

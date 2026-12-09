@@ -1,9 +1,13 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
 import pytest
 
 from spinach.brokers.memory import MemoryBroker
 from spinach.job import Job, JobStatus
 from spinach.task import Task
+
+from .conftest import set_now
 
 
 @pytest.fixture
@@ -87,3 +91,38 @@ def test_decrements_concurrency_count_when_job_ends(broker):
 
     # Start second job now first has finished.
     assert 1 == len(broker.get_jobs_from_queue('q1', 2))
+
+
+def test_enqueue_jobs_from_failure_decrements_concurrency(broker):
+    task = Task(print, 'foo', 'q1', 10, None, max_concurrency=1)
+    broker.set_concurrency_keys([task])
+    job = Job('foo', 'q1', datetime.now(timezone.utc), 10)
+    broker.enqueue_jobs([job])
+
+    [running_job] = broker.get_jobs_from_queue('q1', 1)
+    assert broker._cur_concurrency_keys['foo'] == 1
+
+    # A failed job is re-enqueued, so it no longer counts as running.
+    broker.enqueue_jobs([running_job], from_failure=True)
+    assert broker._cur_concurrency_keys['foo'] == 0
+
+
+def test_periodic_task_is_reenqueued_when_run(broker, patch_now):
+    set_now(datetime(2017, 9, 2, 8, 50, 56, tzinfo=timezone.utc))
+    task = Task(print, 'foo', 'q1', 0, timedelta(seconds=5))
+    broker.register_periodic_tasks([task])
+
+    due = int(broker._scheduler.queue[0].time)
+    with patch.object(broker._scheduler, 'timefunc', return_value=due + 1):
+        broker.move_future_jobs()
+
+    # The callback enqueued a runnable job for the right task/queue.
+    [job] = broker.get_jobs_from_queue('q1', 1)
+    assert job.task_name == 'foo'
+    assert job.queue == 'q1'
+    assert job.status == JobStatus.RUNNING
+
+    # ...and re-armed the same task for its next period.
+    [(next_at, next_name)] = broker.inspect_periodic_tasks()
+    assert next_name == 'foo'
+    assert next_at == (due + 1) + 5

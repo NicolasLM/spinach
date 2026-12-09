@@ -1,5 +1,5 @@
 import copy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest import mock
 
 import pytest
@@ -7,7 +7,7 @@ import pytest
 from spinach.task import (Task, Tasks, Batch, RetryException)
 from spinach import const, exc
 
-from .conftest import get_now
+from .conftest import get_now, set_now
 
 
 @pytest.fixture
@@ -280,3 +280,23 @@ def test_task_raises_if_max_concurrency_less_than_one():
             periodicity=None, max_concurrency=0
         )
     assert "max_concurrency must be greater than zero" in str(e)
+
+
+def test_periodicity_start_snaps_to_hours(patch_now):
+    set_now(datetime(2026, 12, 9, 11, 36, 21))
+    task = Task(
+        print, 'foo', 'foo_queue', max_retries=0,
+        periodicity=timedelta(hours=2),
+        periodicity_start=timedelta(hours=1),
+    )
+    assert task.periodicity_start == 1419
+
+
+def test_periodicity_start_snaps_to_seconds(patch_now):
+    set_now(datetime(2026, 12, 9, 11, 36, 21))
+    task = Task(
+        print, 'foo', 'foo_queue', max_retries=0,
+        periodicity=timedelta(minutes=1),
+        periodicity_start=timedelta(seconds=30),
+    )
+    assert task.periodicity_start == 9

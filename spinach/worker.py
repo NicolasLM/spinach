@@ -1,12 +1,7 @@
 from abc import ABC
 import asyncio
 from logging import getLogger
-try:
-    from queue import SimpleQueue
-except ImportError:
-    # For Python 3.6
-    from queue import Queue as SimpleQueue
-import sys
+from queue import SimpleQueue
 import threading
 import time
 from typing import List
@@ -142,12 +137,6 @@ class AsyncioWorkers(BaseWorkers):
     """
 
     def __init__(self, num_workers: int, namespace: str):
-        # Python 3.6 misses a few asyncio features that make it a pain to
-        # support. Projects using asyncio are most likely already using the
-        # latest version of Python.
-        if sys.version_info < (3, 7):
-            raise Exception("Spinach asyncio workers require Python 3.7+")
-
         super().__init__(num_workers, namespace)
         self._threads.append(threading.Thread(
             target=self._sync_interface_func,

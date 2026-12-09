@@ -2,7 +2,6 @@ from datetime import datetime, timezone
 from queue import Queue
 from unittest.mock import Mock, ANY
 import time
-import sys
 
 import pytest
 
@@ -10,11 +9,7 @@ from spinach import signals
 from spinach.worker import ThreadWorkers, AsyncioWorkers
 from spinach.job import Job
 
-
-# Spinach does not support AsyncIO on Python 3.6
-workers_to_test = [ThreadWorkers]
-if sys.version_info >= (3, 7):
-    workers_to_test.append(AsyncioWorkers)
+workers_to_test = [ThreadWorkers, AsyncioWorkers]
 
 
 @pytest.fixture(params=workers_to_test)

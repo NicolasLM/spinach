@@ -1,5 +1,6 @@
 import copy
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -141,3 +142,17 @@ def test_check_signature(job):
     job.task_func = incompatible_func
     with pytest.raises(InvalidJobSignatureError):
         job.check_signature()
+
+    # non-callables should raise
+    job.task_func = None
+    with pytest.raises(ValueError):
+        job.check_signature()
+
+    # non-inspectables should throw up their hands and hope for the best
+    with patch('spinach.job.logger') as logger:
+        with patch('inspect.signature', side_effect=ValueError):
+            job.task_func = dict
+            job.check_signature()
+            logger.info.assert_called_once_with(
+                'Cannot verify job signature, assuming it is correct'
+            )

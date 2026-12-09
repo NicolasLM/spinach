@@ -7,7 +7,7 @@ import pytest
 
 from spinach import signals
 from spinach.worker import ThreadWorkers, AsyncioWorkers
-from spinach.job import Job
+from spinach.job import Job, JobStatus
 
 workers_to_test = [ThreadWorkers, AsyncioWorkers]
 
@@ -21,7 +21,11 @@ def workers(request):
 
 @pytest.fixture
 def job():
-    task_func = Mock()
+    class _Awaitable:
+        def __await__(self):
+            return iter(())
+
+    task_func = Mock(return_value=_Awaitable())
     job = Job('foo_task', 'foo_queue', datetime.now(timezone.utc), 10,
               task_args=(1, 2), task_kwargs={'foo': 'bar'})
     job.task_func = task_func
@@ -49,6 +53,7 @@ def test_job_execution(workers, job):
     # Executed function raised no error
     task_func.assert_called_once_with(*job.task_args, **job.task_kwargs)
     assert workers.out_queue.get() is job
+    assert job.status is JobStatus.SUCCEEDED
     assert workers.can_accept_job()
 
 
@@ -64,6 +69,7 @@ def test_job_execution_exception(workers, job):
 
     task_func.assert_called_once_with(*job.task_args, **job.task_kwargs)
     assert workers.out_queue.get() is job
+    assert job.status is JobStatus.NOT_SET
 
 
 def test_submit_job_shutdown_workers(workers, job):

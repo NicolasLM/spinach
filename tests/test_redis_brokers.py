@@ -248,6 +248,15 @@ def test_set_concurrency_keys_ignores_tasks_without_concurrency(broker):
     ) is None
 
 
+def test_set_concurrency_keys_with_no_tasks_does_nothing(broker):
+    with patch.object(broker, '_run_script') as run_script:
+        broker.set_concurrency_keys([])
+
+    run_script.assert_not_called()
+    result = broker._r.hgetall(broker._to_namespaced(MAX_CONCURRENCY_KEY))
+    assert result == {}
+
+
 def test_set_concurrency_keys_doesnt_overwrite_existing_concurrency(broker):
     current_c = random.randint(1, 10)
     set_concurrency_keys(broker, current_concurrency=current_c)

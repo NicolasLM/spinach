@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import math
 import os
+import sys
 import threading
-from unittest.mock import patch
+from unittest.mock import call, patch, Mock
 import uuid
 
 import pytest
@@ -13,11 +15,12 @@ except ImportError:
 
 from spinach import Engine
 from spinach.brokers.postgres import (
-    PostgresBroker, _tls_is_verified, django_connection,
-    sqlalchemy_connection,
+    PostgresBroker, _raw_connection, _sql, _ssl_in_use, _tls_is_verified,
+    django_connection, sqlalchemy_connection,
 )
 from spinach.job import Job, JobStatus
 from spinach.task import Task
+from .conftest import get_now, set_now
 
 
 def _dsn():
@@ -68,6 +71,23 @@ def test_tls_is_verified_only_for_verify_full():
     assert not _tls_is_verified(_SslConn('require'))
     assert not _tls_is_verified(_SslConn('prefer'))
     assert not _tls_is_verified(_SslConn(None))
+
+
+def test_ssl_in_use_is_false_without_a_pgconn():
+    assert _ssl_in_use(None) is False
+
+
+def test_raw_connection_rejects_a_non_connection():
+    with pytest.raises(RuntimeError, match='psycopg'):
+        _raw_connection(None)
+
+
+def test_postgres_broker_requires_the_postgres_extra(monkeypatch):
+    import spinach.brokers.postgres as pg
+
+    monkeypatch.setattr(pg, 'aiosql', None)
+    with pytest.raises(ImportError, match='postgres extra'):
+        PostgresBroker(_dsn(), require_ssl=False)
 
 
 def test_require_ssl_rejects_a_plaintext_session():
@@ -197,6 +217,55 @@ def test_startup_checks_the_schema():
             )
 
 
+def test_startup_rejects_the_wrong_primary_key():
+    name = 'spinach_pkcheck'
+    with psycopg.connect(_dsn(), autocommit=True) as admin:
+        admin.execute('DROP DATABASE IF EXISTS spinach_pkcheck')
+        admin.execute('CREATE DATABASE spinach_pkcheck')
+    dsn = psycopg.conninfo.make_conninfo(_dsn(), dbname=name)
+    try:
+        created = PostgresBroker(dsn, require_ssl=False)
+        created.close()
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                'ALTER TABLE spinach_broker '
+                'DROP CONSTRAINT spinach_broker_pkey'
+            )
+            conn.execute(
+                'ALTER TABLE spinach_broker ADD PRIMARY KEY (namespace)'
+            )
+        with pytest.raises(RuntimeError, match='primary key'):
+            PostgresBroker(dsn, ensure_schema=False, require_ssl=False)
+    finally:
+        with psycopg.connect(_dsn(), autocommit=True) as admin:
+            admin.execute(
+                'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+                'WHERE datname = %s',
+                (name,),
+            )
+            admin.execute('DROP DATABASE IF EXISTS spinach_pkcheck')
+
+
+@patch("spinach.brokers.postgres.logger")
+def test_apply_schema_rolls_back_when_the_schema_fails(logger):
+    conn = Mock()
+    conn.rollback.side_effect = (None, RuntimeError("rollback"))
+
+    with patch("spinach.brokers.postgres._sql") as sql:
+        with patch("spinach.brokers.postgres._schema") as schema:
+            schema.return_value.apply_schema.side_effect = RuntimeError("test")
+            with pytest.raises(RuntimeError, match='test'):
+                PostgresBroker._apply_schema(Mock(), conn)
+
+    sql.return_value.lock_schema.assert_called_once_with(conn)
+    conn.rollback.assert_has_calls([call(), call()])
+    logger.exception.assert_called_once_with(
+        "Ignoring rollback before schema unlock"
+    )
+    sql.return_value.unlock_schema.assert_called_once_with(conn)
+    conn.commit.assert_called_once_with()
+
+
 def test_django_connection_returns_the_open_connection(monkeypatch):
     django_db = pytest.importorskip('django.db')
     sentinel = object()
@@ -232,6 +301,26 @@ def test_django_connection_opens_when_needed(monkeypatch):
     assert django_connection() is sentinel
 
 
+def test_django_connection_requires_django(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'django.db', None)
+    with pytest.raises(RuntimeError, match='requires Django'):
+        django_connection()
+
+
+def test_django_connection_rejects_an_unopened_connection(monkeypatch):
+    django_db = pytest.importorskip('django.db')
+
+    class Wrapper:
+        connection = None
+
+        def ensure_connection(self):
+            pass
+
+    monkeypatch.setattr(django_db, 'connections', {'default': Wrapper()})
+    with pytest.raises(RuntimeError, match='not open'):
+        django_connection()
+
+
 def test_sqlalchemy_connection_returns_the_driver():
     driver = object()
 
@@ -255,6 +344,11 @@ def test_sqlalchemy_connection_rejects_a_missing_driver():
 
     with pytest.raises(RuntimeError, match='not available'):
         sqlalchemy_connection(Session())
+
+
+def test_sqlalchemy_connection_rejects_a_session_without_a_connection():
+    with pytest.raises(RuntimeError, match='driver connection'):
+        sqlalchemy_connection(None)
 
 
 @pytest.fixture
@@ -294,6 +388,24 @@ def _spin():
     broker = _open()
     broker.must_stop_periodicity = 0.01
     return Engine(broker, namespace=namespace), broker
+
+
+def test_start_is_idempotent(broker):
+    expected = broker._subscriber_thread
+    broker.start()
+    assert broker._subscriber_thread is expected
+
+
+def test_close_stops_the_subscriber():
+    broker = _open()
+    broker.namespace = 'close-' + uuid.uuid4().hex
+    try:
+        broker.start()
+        assert broker._subscriber_thread is not None
+        broker.close()
+        assert broker._subscriber_thread is None
+    finally:
+        broker.close()
 
 
 def test_join_transaction_commits_with_the_local_row():
@@ -384,6 +496,43 @@ def test_join_transaction_rejects_autocommit():
                     pass
     finally:
         broker.close()
+
+
+def test_join_transaction_handles_nested_contexts(broker):
+    with psycopg.connect(_dsn()) as first, psycopg.connect(_dsn()) as second:
+        with broker.join_transaction(first):
+            with broker.join_transaction(first):
+                pass
+            with pytest.raises(RuntimeError, match='already joined'):
+                with broker.join_transaction(second):
+                    pass
+
+
+def test_joined_connection_rejects_a_different_broker():
+    from spinach.brokers.postgres import _joined
+
+    broker = object.__new__(PostgresBroker)
+    token = _joined.set((id(broker) + 1, object()))
+    try:
+        with pytest.raises(RuntimeError, match='different broker'):
+            broker.joined_connection()
+    finally:
+        _joined.reset(token)
+
+
+def test_check_connection_rejects_a_closed_connection():
+    broker = object.__new__(PostgresBroker)
+    with psycopg.connect(_dsn()) as conn:
+        pass
+    with pytest.raises(RuntimeError, match='closed'):
+        broker.check_connection(conn)
+
+
+def test_empty_operations_do_not_touch_the_database():
+    broker = object.__new__(PostgresBroker)
+    broker.enqueue_in_transaction([], None)
+    broker.enqueue_jobs([])
+    assert broker.get_jobs_from_queue('q', 0) == []
 
 
 def test_join_transaction_rejects_a_different_table():
@@ -768,5 +917,80 @@ def test_flush_keeps_other_namespaces():
         assert len(second.get_jobs_from_queue('q', 1)) == 1
     finally:
         second.flush()
+        first.close()
+        second.close()
+
+
+def test_periodic_tasks_are_enqueued_when_due(broker, patch_now):
+    broker.register_periodic_tasks([
+        Task(print, 'tick', 'periodic_q', 0, timedelta(seconds=5)),
+    ])
+    set_now(get_now() + timedelta(seconds=10))
+    assert broker.move_future_jobs() == 1
+    jobs = broker.get_jobs_from_queue('periodic_q', 10)
+    assert [job.task_name for job in jobs] == ['tick']
+    [(next_at, name)] = broker.inspect_periodic_tasks()
+    assert name == 'tick'
+    expected = int(math.ceil(get_now().timestamp())) + 5
+    assert next_at == expected
+
+
+def test_register_periodic_tasks_updates_and_prunes(broker):
+    foo = Task(print, 'foo', 'q', 0, timedelta(seconds=5))
+    bar = Task(print, 'bar', 'q', 0, timedelta(seconds=10))
+    broker.register_periodic_tasks([foo, bar])
+
+    foo.periodicity_start = 9
+    broker.register_periodic_tasks([foo])
+    assert [name for _, name in broker.inspect_periodic_tasks()] == ['foo']
+
+    foo.periodicity = timedelta(seconds=7)
+    broker.register_periodic_tasks([foo])
+
+    broker.register_periodic_tasks([foo])
+    assert [name for _, name in broker.inspect_periodic_tasks()] == ['foo']
+
+
+def test_register_periodic_tasks_requires_a_periodicity(broker):
+    task = Task(print, 'foo', 'q', 0, None)
+    with pytest.raises(ValueError, match='has no periodicity'):
+        broker.register_periodic_tasks([task])
+
+
+def test_move_future_jobs_requeues_jobs_of_a_dead_broker():
+    namespace = 'deadseen-' + uuid.uuid4().hex
+    first = _open()
+    second = _open()
+    first.namespace = namespace
+    second.namespace = namespace
+    try:
+        now = datetime.now(timezone.utc)
+        job = Job('gone', 'q', now, 0)
+        first.enqueue_jobs([job])
+        assert len(first.get_jobs_from_queue('q', 10)) == 1
+        first.move_future_jobs()
+        with psycopg.connect(_dsn(), autocommit=True) as conn:
+            conn.execute(
+                'UPDATE spinach_broker '
+                'SET last_seen_at = last_seen_at - %s '
+                'WHERE namespace = %s AND broker_id = %s',
+                (
+                    first.broker_dead_threshold_seconds + 60,
+                    namespace,
+                    first._id,
+                ),
+            )
+        second.move_future_jobs()
+        assert all(
+            item['id'] != str(first._id)
+            for item in second.get_all_brokers()
+        )
+        with psycopg.connect(_dsn()) as conn:
+            running = _sql().select_running_jobs_of_broker(
+                conn, namespace=namespace, broker_id=first._id
+            )
+            assert list(running) == []
+    finally:
+        first.flush()
         first.close()
         second.close()

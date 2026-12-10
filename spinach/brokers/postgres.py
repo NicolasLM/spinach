@@ -33,9 +33,7 @@ here = path.abspath(path.dirname(__file__))
 _SCHEMA_VERSION = 1
 # (column, format_type, not_null). format_type is what Postgres reports.
 _SCHEMA_COLUMNS = {
-    'spinach_schema': (
-        ('version', 'integer', True),
-    ),
+    'spinach_schema': (('version', 'integer', True),),
     'spinach_queue_job': (
         ('namespace', 'text', True),
         ('queue', 'text', True),
@@ -123,13 +121,15 @@ _joined = contextvars.ContextVar('spinach_pg_joined', default=None)
 @functools.lru_cache(maxsize=None)
 def _sql():
     return aiosql.from_path(
-        path.join(here, 'postgres_scripts', 'postgres_queries.sql'), 'psycopg')
+        path.join(here, 'postgres_scripts', 'postgres_queries.sql'), 'psycopg'
+    )
 
 
 @functools.lru_cache(maxsize=None)
 def _schema():
     return aiosql.from_path(
-        path.join(here, 'postgres_scripts', 'postgres_schema.sql'), 'psycopg')
+        path.join(here, 'postgres_scripts', 'postgres_schema.sql'), 'psycopg'
+    )
 
 
 def _cluster_identity(conn):
@@ -145,12 +145,10 @@ def _cluster_identity(conn):
 
 def _connection_sslmode(conn):
     """The sslmode libpq stored, or '' when it was left implicit."""
-    info = getattr(conn, 'info', None)
-    getter = getattr(info, 'get_parameters', None)
-    if getter is None:
+    try:
+        return str(conn.info.get_parameters()['sslmode'] or '').lower()
+    except (AttributeError, KeyError):
         return ''
-    params = getter() or {}
-    return str(params.get('sslmode') or '').lower()
 
 
 def _assert_schema(conn):
@@ -165,7 +163,7 @@ def _assert_schema(conn):
     versions = {int(row[0]) for row in rows}
     if versions != {_SCHEMA_VERSION}:
         raise RuntimeError(
-            'spinach_schema version must be %s' % _SCHEMA_VERSION
+            f'spinach_schema version must be {_SCHEMA_VERSION}'
         )
 
 
@@ -173,26 +171,22 @@ def _assert_table(conn, table, expected, primary_key):
     relation = _sql().regclass(conn, name=table)
     if relation is None:
         raise RuntimeError(
-            'spinach schema is missing %s. Apply '
-            'spinach/brokers/postgres_scripts/postgres_schema.sql' % table
+            f'spinach schema is missing {table}. '
+            'Apply spinach/brokers/postgres_scripts/postgres_schema.sql'
         )
     rows = list(_sql().table_columns(conn, name=table))
-    found = {
-        name: (typ, bool(not_null))
-        for name, typ, not_null in rows
-    }
+    found = {name: (typ, bool(not_null)) for name, typ, not_null in rows}
     for name, typ, not_null in expected:
         if found.get(name) != (typ, not_null):
             raise RuntimeError(
-                'spinach schema column %s.%s must be %s'
-                % (table, name, typ)
+                f'spinach schema column {table}.{name} must be {typ}'
             )
     key_rows = list(_sql().primary_key_columns(conn, name=table))
     got = tuple(row[0] for row in key_rows)
     if got != primary_key:
         raise RuntimeError(
-            'spinach schema primary key for %s must be (%s)'
-            % (table, ', '.join(primary_key))
+            f'spinach schema primary key for {table} must be '
+            f'({", ".join(primary_key)})'
         )
     _assert_defaults(conn, table)
 
@@ -203,14 +197,15 @@ def _assert_defaults(conn, table):
     if not required:
         return
     rows = list(
-        _sql().column_defaults(conn, name=table, columns=list(required)))
+        _sql().column_defaults(conn, name=table, columns=list(required))
+    )
     found = {name: expr for name, expr in rows}
     for column, (pattern, expected) in required.items():
         expr = found.get(column)
         if expr is None or pattern.match(expr) is None:
             raise RuntimeError(
-                'spinach schema column %s.%s must default to %s'
-                % (table, column, expected)
+                f'spinach schema column {table}.{column} must default to '
+                f'{expected}'
             )
 
 
@@ -225,35 +220,28 @@ def _relation_ids(conn):
 
 def _ssl_in_use(conn):
     # psycopg exposes libpq's PQsslInUse on the pgconn object.
-    pgconn = getattr(conn, 'pgconn', None)
-    if pgconn is not None and hasattr(pgconn, 'ssl_in_use'):
-        return bool(pgconn.ssl_in_use)
-    return False
+    try:
+        return bool(conn.pgconn.ssl_in_use)
+    except AttributeError:
+        return False
 
 
 def _tls_is_verified(conn):
     """True when the session is TLS and the server certificate was checked."""
-    return (
-        _ssl_in_use(conn)
-        and _connection_sslmode(conn) == _VERIFIED_SSLMODE
-    )
+    return _ssl_in_use(conn) and _connection_sslmode(conn) == _VERIFIED_SSLMODE
 
 
 def _raw_connection(connection):
     """Return the psycopg connection behind a connection or cursor."""
-    if connection is None:
+    try:
+        # Cursors expose their Connection as .connection
+        raw = getattr(connection, 'connection', connection)
+        _, _ = raw.info, raw.execute
+    except AttributeError:
         raise RuntimeError(
-            'join_transaction requires a psycopg connection'
-        )
-    if getattr(connection, 'info', None) is not None and hasattr(
-            connection, 'execute'):
-        return connection
-    inner = getattr(connection, 'connection', None)
-    if inner is not None and getattr(inner, 'info', None) is not None:
-        return inner
-    raise RuntimeError(
-        'join_transaction requires a psycopg Connection or Cursor'
-    )
+            'join_transaction requires a psycopg Connection or Cursor'
+        ) from None
+    return raw
 
 
 def _score_time(score):
@@ -297,9 +285,7 @@ def sqlalchemy_connection(session):
             'SQLAlchemy session does not expose a driver connection'
         ) from exc
     if raw is None:
-        raise RuntimeError(
-            'SQLAlchemy driver connection is not available'
-        )
+        raise RuntimeError('SQLAlchemy driver connection is not available')
     return raw
 
 
@@ -323,11 +309,12 @@ class PostgresBroker(Broker):
     broker_dead_threshold_seconds = 1800
 
     def __init__(
-            self,
-            dsn: str,
-            enqueue_job_max_retries: int = DEFAULT_ENQUEUE_JOB_RETRIES,
-            ensure_schema: bool = True,
-            require_ssl: bool = True):
+        self,
+        dsn: str,
+        enqueue_job_max_retries: int = DEFAULT_ENQUEUE_JOB_RETRIES,
+        ensure_schema: bool = True,
+        require_ssl: bool = True,
+    ):
         super().__init__()
         if dsn is None or not str(dsn).strip():
             raise ValueError('dsn is required')
@@ -392,9 +379,7 @@ class PostgresBroker(Broker):
             try:
                 conn.rollback()
             except Exception:
-                logger.exception(
-                    'Ignoring rollback before schema unlock'
-                )
+                logger.exception('Ignoring rollback before schema unlock')
             _sql().unlock_schema(conn)
             conn.commit()
 
@@ -435,9 +420,7 @@ class PostgresBroker(Broker):
         if current is not None:
             broker_id, existing = current
             if broker_id != id(self) or existing is not connection:
-                raise RuntimeError(
-                    'a different transaction is already joined'
-                )
+                raise RuntimeError('a different transaction is already joined')
             yield
             return
         token = _joined.set((id(self), connection))
@@ -464,9 +447,7 @@ class PostgresBroker(Broker):
             return
         self.check_connection(connection)
         self._mark_initial_status(jobs)
-        self._write_jobs(
-            connection, jobs, from_failure=False, token=None
-        )
+        self._write_jobs(connection, jobs, from_failure=False, token=None)
 
     def enqueue_jobs(self, jobs: Iterable[Job], from_failure: bool = False):
         jobs = list(jobs)
@@ -514,8 +495,11 @@ class PostgresBroker(Broker):
                 self._insert_queue(conn, job)
             else:
                 _sql().insert_future_job(
-                    conn, namespace=self.namespace, job_id=job.id,
-                    at=_job_due(job), payload=job.serialize(),
+                    conn,
+                    namespace=self.namespace,
+                    job_id=job.id,
+                    at=_job_due(job),
+                    payload=job.serialize(),
                 )
             if from_failure:
                 self._delete_running(conn, self._id, job.id)
@@ -526,29 +510,37 @@ class PostgresBroker(Broker):
 
     def _insert_queue(self, conn, job: Job):
         _sql().insert_queue_job(
-            conn, namespace=self.namespace, queue=job.queue,
-            job_id=job.id, task_name=job.task_name,
+            conn,
+            namespace=self.namespace,
+            queue=job.queue,
+            job_id=job.id,
+            task_name=job.task_name,
             payload=job.serialize(),
         )
 
     def _insert_running(self, conn, job: Job):
         _sql().insert_running_job(
-            conn, namespace=self.namespace, broker_id=self._id,
-            job_id=job.id, task_name=job.task_name, queue=job.queue,
-            max_retries=job.max_retries, retries=job.retries,
+            conn,
+            namespace=self.namespace,
+            broker_id=self._id,
+            job_id=job.id,
+            task_name=job.task_name,
+            queue=job.queue,
+            max_retries=job.max_retries,
+            retries=job.retries,
             payload=job.serialize(),
         )
 
     def _delete_running(self, conn, broker_id, job_id):
         _sql().delete_running_job(
-            conn, namespace=self.namespace, broker_id=broker_id,
+            conn,
+            namespace=self.namespace,
+            broker_id=broker_id,
             job_id=job_id,
         )
 
     def _notify(self, conn):
-        _sql().notify(
-            conn, channel=_NOTIFY_CHANNEL, payload=self.namespace
-        )
+        _sql().notify(conn, channel=_NOTIFY_CHANNEL, payload=self.namespace)
 
     def _lock_concurrency(self, conn):
         _sql().lock_concurrency(conn, namespace=self.namespace)
@@ -559,7 +551,9 @@ class PostgresBroker(Broker):
             counts[job.task_name] = counts.get(job.task_name, 0) + 1
         for name in sorted(counts):
             _sql().decrement_concurrency(
-                conn, namespace=self.namespace, task_name=name,
+                conn,
+                namespace=self.namespace,
+                task_name=name,
                 amount=counts[name],
             )
 
@@ -569,7 +563,9 @@ class PostgresBroker(Broker):
             counts[name] = counts.get(name, 0) + 1
         for name in sorted(counts):
             _sql().increment_concurrency(
-                conn, namespace=self.namespace, task_name=name,
+                conn,
+                namespace=self.namespace,
+                task_name=name,
                 amount=counts[name],
             )
 
@@ -586,7 +582,9 @@ class PostgresBroker(Broker):
         skipped = []
         while len(jobs) < max_jobs:
             row = _sql().claim_next_job(
-                conn, namespace=self.namespace, queue=queue,
+                conn,
+                namespace=self.namespace,
+                queue=queue,
                 skipped=skipped,
             )
             if row is None:
@@ -609,9 +607,7 @@ class PostgresBroker(Broker):
         return jobs
 
     def _delete_queue_job(self, conn, job_id):
-        _sql().delete_queue_job(
-            conn, namespace=self.namespace, job_id=job_id
-        )
+        _sql().delete_queue_job(conn, namespace=self.namespace, job_id=job_id)
 
     def remove_job_from_running(self, job: Job):
         with self._transaction() as conn:
@@ -637,23 +633,22 @@ class PostgresBroker(Broker):
         return Job.deserialize(payload)
 
     def move_future_jobs(self) -> int:
-        now_score = int(math.ceil(
-            datetime.now(timezone.utc).timestamp()
-        ))
+        now_score = int(math.ceil(datetime.now(timezone.utc).timestamp()))
         now_dt = _score_time(now_score)
         with self._transaction() as conn:
             info = self._get_broker_info()
             _sql().upsert_broker(
-                conn, namespace=self.namespace, broker_id=self._id,
+                conn,
+                namespace=self.namespace,
+                broker_id=self._id,
                 last_seen_at=info['last_seen_at'],
                 info=json.dumps(info),
             )
-            _sql().purge_idempotency_tokens(
-                conn, namespace=self.namespace
-            )
+            _sql().purge_idempotency_tokens(conn, namespace=self.namespace)
             cutoff = now_score - self.broker_dead_threshold_seconds
             dead_ids = [
-                row[0] for row in _sql().find_dead_brokers(
+                row[0]
+                for row in _sql().find_dead_brokers(
                     conn, namespace=self.namespace, cutoff=cutoff
                 )
             ]
@@ -665,9 +660,11 @@ class PostgresBroker(Broker):
         return moved
 
     def _move_due_future_jobs(self, conn, now_dt):
-        rows = list(_sql().select_due_future_jobs(
-            conn, namespace=self.namespace, due=now_dt
-        ))
+        rows = list(
+            _sql().select_due_future_jobs(
+                conn, namespace=self.namespace, due=now_dt
+            )
+        )
         for job_id, payload in rows:
             job = Job.deserialize(payload)
             job.status = JobStatus.QUEUED
@@ -680,10 +677,14 @@ class PostgresBroker(Broker):
     def _fire_periodic(self, conn, now_score, now_dt):
         if self._number_periodic_tasks < 1:
             return 0
-        rows = list(_sql().select_due_periodic_tasks(
-            conn, namespace=self.namespace, due=now_dt,
-            max_tasks=self._number_periodic_tasks,
-        ))
+        rows = list(
+            _sql().select_due_periodic_tasks(
+                conn,
+                namespace=self.namespace,
+                due=now_dt,
+                max_tasks=self._number_periodic_tasks,
+            )
+        )
         at = _score_time(now_score)
         for name, payload, period in rows:
             task = json.loads(payload)
@@ -692,7 +693,9 @@ class PostgresBroker(Broker):
             self._insert_queue(conn, job)
             next_at = _score_time(int(now_score) + int(period))
             _sql().advance_periodic_task(
-                conn, namespace=self.namespace, name=name,
+                conn,
+                namespace=self.namespace,
+                name=name,
                 next_at=next_at,
             )
         return len(rows)
@@ -700,11 +703,9 @@ class PostgresBroker(Broker):
     def _requeue_detected_dead_brokers(self, dead_ids):
         if not dead_ids:
             return
-        known = {
-            item['id']: item for item in self.get_all_brokers()
-        }
+        known = {item['id']: item for item in self.get_all_brokers()}
         for dead_id in dead_ids:
-            if dead_id == str(self._id):
+            if dead_id == str(self._id):  # pragma: nocover
                 continue
             dead_broker = known.get(dead_id) or {
                 'id': dead_id,
@@ -712,23 +713,27 @@ class PostgresBroker(Broker):
             }
             logger.debug(
                 'Worker %s on %s detected dead, re-enqueuing its jobs',
-                dead_broker['id'], dead_broker['name'],
+                dead_broker['id'],
+                dead_broker['name'],
             )
             num, failed = self.enqueue_jobs_from_dead_broker(
                 uuid.UUID(dead_id)
             )
             logger.warning(
                 'Worker %s on %s marked as dead, %d jobs were re-enqueued',
-                dead_broker['id'], dead_broker['name'], num,
+                dead_broker['id'],
+                dead_broker['name'],
+                num,
             )
             err = Exception(
-                'Worker %s died and max_retries exceeded'
-                % dead_broker['name']
+                f'Worker {dead_broker["name"]} died and max_retries exceeded'
             )
             for payload in failed:
                 advance_job_status(
-                    self.namespace, Job.deserialize(payload),
-                    duration=0.0, err=err,
+                    self.namespace,
+                    Job.deserialize(payload),
+                    duration=0.0,
+                    err=err,
                 )
 
     def register_periodic_tasks(self, tasks: Iterable[Task]):
@@ -736,9 +741,11 @@ class PostgresBroker(Broker):
         self._number_periodic_tasks = len(tasks)
         now_score = int(self.start_at().timestamp())
         with self._transaction() as conn:
-            rows = list(_sql().select_periodic_tasks_for_update(
-                conn, namespace=self.namespace
-            ))
+            rows = list(
+                _sql().select_periodic_tasks_for_update(
+                    conn, namespace=self.namespace
+                )
+            )
             existing = {}
             for name, period, payload in rows:
                 stored = json.loads(payload)
@@ -753,7 +760,7 @@ class PostgresBroker(Broker):
                 period = data['periodicity']
                 if period is None:
                     raise ValueError(
-                        'periodic task %s has no periodicity' % task.name
+                        f'periodic task {task.name} has no periodicity'
                     )
                 period = int(period)
                 start = int(data.get('periodicity_start') or 0)
@@ -762,27 +769,38 @@ class PostgresBroker(Broker):
                 if previous is None:
                     next_at = _score_time(now_score + period + start)
                     _sql().insert_periodic_task(
-                        conn, namespace=self.namespace, name=task.name,
-                        periodicity_seconds=period, next_at=next_at,
+                        conn,
+                        namespace=self.namespace,
+                        name=task.name,
+                        periodicity_seconds=period,
+                        next_at=next_at,
                         payload=payload,
                     )
                 elif previous[1] != start:
                     next_at = _score_time(now_score + period + start)
                     _sql().update_periodic_task_schedule(
-                        conn, namespace=self.namespace, name=task.name,
-                        periodicity_seconds=period, next_at=next_at,
+                        conn,
+                        namespace=self.namespace,
+                        name=task.name,
+                        periodicity_seconds=period,
+                        next_at=next_at,
                         payload=payload,
                     )
                 elif previous[0] != period:
                     next_at = _score_time(now_score + period)
                     _sql().update_periodic_task_schedule(
-                        conn, namespace=self.namespace, name=task.name,
-                        periodicity_seconds=period, next_at=next_at,
+                        conn,
+                        namespace=self.namespace,
+                        name=task.name,
+                        periodicity_seconds=period,
+                        next_at=next_at,
                         payload=payload,
                     )
                 else:
                     _sql().update_periodic_task_payload(
-                        conn, namespace=self.namespace, name=task.name,
+                        conn,
+                        namespace=self.namespace,
+                        name=task.name,
                         payload=payload,
                     )
             for name in existing:
@@ -793,24 +811,18 @@ class PostgresBroker(Broker):
 
     def inspect_periodic_tasks(self) -> List[Tuple[int, str]]:
         with self._transaction() as conn:
-            rows = list(_sql().list_periodic_tasks(
-                conn, namespace=self.namespace
-            ))
-        return [
-            (int(round(row[0].timestamp())), row[1]) for row in rows
-        ]
+            rows = list(
+                _sql().list_periodic_tasks(conn, namespace=self.namespace)
+            )
+        return [(int(round(row[0].timestamp())), row[1]) for row in rows]
 
     @property
     def next_future_periodic_delta(self) -> Optional[float]:
         with self._transaction() as conn:
-            next_at = _sql().next_periodic_at(
-                conn, namespace=self.namespace
-            )
+            next_at = _sql().next_periodic_at(conn, namespace=self.namespace)
         if next_at is None:
             return None
-        delta = (
-            next_at - datetime.now(timezone.utc)
-        ).total_seconds()
+        delta = (next_at - datetime.now(timezone.utc)).total_seconds()
         if delta < 0:
             return 0
         return delta
@@ -827,7 +839,9 @@ class PostgresBroker(Broker):
                     continue
                 names.append(task.name)
                 _sql().upsert_concurrency(
-                    conn, namespace=self.namespace, task_name=task.name,
+                    conn,
+                    namespace=self.namespace,
+                    task_name=task.name,
                     max_concurrency=maximum,
                 )
             if names:
@@ -835,9 +849,7 @@ class PostgresBroker(Broker):
                     conn, namespace=self.namespace, task_names=names
                 )
             else:
-                _sql().delete_all_concurrency(
-                    conn, namespace=self.namespace
-                )
+                _sql().delete_all_concurrency(conn, namespace=self.namespace)
 
     def flush(self):
         with self._transaction() as conn:
@@ -845,9 +857,9 @@ class PostgresBroker(Broker):
 
     def get_all_brokers(self):
         with self._transaction() as conn:
-            rows = list(_sql().list_broker_infos(
-                conn, namespace=self.namespace
-            ))
+            rows = list(
+                _sql().list_broker_infos(conn, namespace=self.namespace)
+            )
         return [json.loads(row[0]) for row in rows]
 
     def enqueue_jobs_from_dead_broker(
@@ -861,9 +873,11 @@ class PostgresBroker(Broker):
             conn, namespace=self.namespace, broker_id=dead_broker_id
         )
         self._lock_concurrency(conn)
-        rows = list(_sql().select_running_jobs_of_broker(
-            conn, namespace=self.namespace, broker_id=dead_broker_id
-        ))
+        rows = list(
+            _sql().select_running_jobs_of_broker(
+                conn, namespace=self.namespace, broker_id=dead_broker_id
+            )
+        )
         tracked = []
         retryable = []
         failed = []
@@ -899,7 +913,8 @@ class PostgresBroker(Broker):
             conn.execute('LISTEN spinach_notify')
             while not self._must_stop.is_set():
                 for notify in conn.notifies(
-                        timeout=self.must_stop_periodicity):
+                    timeout=self.must_stop_periodicity
+                ):
                     if notify.payload == self.namespace:
                         logger.debug(
                             'Got a notification for namespace %s',
@@ -912,14 +927,14 @@ class PostgresBroker(Broker):
         logger.debug('Postgres broker subscriber terminated')
 
     def _deregister(self):
-        if self._pool is None or not self._namespace:
+        if self._pool is None or not self._namespace:  # pragma: nocover
             return
         try:
             with self._transaction() as conn:
                 _sql().delete_broker(
                     conn, namespace=self.namespace, broker_id=self._id
                 )
-        except Exception:
+        except Exception:  # pragma: nocover
             logger.exception('Failed to deregister Postgres broker')
 
     def start(self):

@@ -318,7 +318,7 @@ class Engine:
                 self._broker.remove_job_from_running(job)
             elif job.status is JobStatus.NOT_SET:
                 self._broker.enqueue_jobs([job], from_failure=True)
-            else:
+            else:  # pragma: nocover
                 raise RuntimeError('Received job with an incorrect status')
 
         logger.debug('Result notifier terminated')

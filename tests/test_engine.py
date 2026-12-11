@@ -1,10 +1,12 @@
 from contextlib import contextmanager
+from queue import SimpleQueue
 from unittest.mock import Mock, ANY, patch
 
 import pytest
 
 from spinach import Engine, MemoryBroker, RedisBroker, Batch, Tasks
 from spinach.exc import UnknownTask
+from spinach.job import Job, JobStatus, advance_job_status
 
 from .conftest import get_now
 
@@ -203,3 +205,74 @@ def test_start_workers_blocking():
     spin = Engine(MemoryBroker(), namespace='tests')
     spin.start_workers(number=1, block=True, stop_when_queue_empty=True)
     assert not spin._must_stop.is_set()
+
+
+@pytest.mark.parametrize('join_exception', [KeyboardInterrupt, AttributeError])
+def test_start_workers_blocking_sigterm(join_exception):
+    spin = Engine(Mock(), namespace='tests')
+    arb = Mock()
+    arb.join.side_effect = join_exception
+
+    with patch('spinach.engine.threading.Thread', side_effect=[Mock(), arb]):
+        with patch.object(spin, 'stop_workers') as stop_workers:
+            spin.start_workers(number=1, block=True, workers_class=Mock)
+
+    if join_exception is KeyboardInterrupt:
+        stop_workers.assert_called_once_with()
+    else:
+        stop_workers.assert_not_called()
+
+
+def test_arbiter_handles_unknown_jobs():
+    # A broker fixture that will return an "orphaned" job from the queue,
+    # unattached to any task
+    job = Job('foo_task', 'foo_queue', get_now(), 0)
+    broker = Mock()
+    broker.get_jobs_from_queue.side_effect = [[job], []]
+    broker.is_queue_empty.return_value = True
+    # Pre-flight sanity check
+    assert job.status is JobStatus.NOT_SET
+
+    # Consume the "queue"
+    with patch(
+        'spinach.engine.advance_job_status', wraps=advance_job_status
+    ) as advance:
+        spin = Engine(broker, namespace='tests')
+        spin.start_workers(
+            number=1,
+            queue='foo_queue',
+            block=True,
+            stop_when_queue_empty=True,
+        )
+
+    # The Job is set to FAILED and removed without being enqueued
+    advance.assert_called_once_with('tests', job, 0.0, ANY)
+    assert isinstance(advance.call_args.args[-1], UnknownTask)
+    assert job.status is JobStatus.FAILED
+    broker.remove_job_from_running.assert_called_once_with(job)
+    broker.enqueue_jobs.assert_not_called()
+
+
+def test_result_notifier_reenqueues_retryable_job():
+    job = Job('foo_task', 'foo_queue', get_now(), 1)
+    broker = Mock()
+    broker.get_jobs_from_queue.side_effect = [[job], []]
+    broker.is_queue_empty.return_value = True
+
+    tasks = Tasks()
+
+    def failing():
+        raise RuntimeError('boom')
+
+    tasks.add(failing, 'foo_task')
+
+    spin = Engine(broker, namespace='tests')
+    spin.attach_tasks(tasks)
+    spin.start_workers(
+        number=1, queue='foo_queue', block=True, stop_when_queue_empty=True,
+    )
+
+    broker.enqueue_jobs.assert_called_once_with([job], from_failure=True)
+    broker.remove_job_from_running.assert_not_called()
+    assert job.status is JobStatus.NOT_SET
+    assert job.retries == 1

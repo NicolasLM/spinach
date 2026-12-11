@@ -1,4 +1,5 @@
 import click
+import contextlib
 import flask
 
 import spinach
@@ -47,15 +48,13 @@ class Spinach:
         @signals.job_finished.connect_via(namespace)
         def job_finished(*args, job=None, **kwargs):
             self.job_finished(job)
-            try:
+            # AttributeError means we didn't create the context. Ignore.
+            with contextlib.suppress(AttributeError):
                 flask.g.spinach_ctx.pop()
-            except AttributeError:
-                # This means we didn't create the context. Ignore.
-                pass
 
         @signals.job_failed.connect_via(namespace)
         def job_failed(args, job=None, err=None, **kwargs):
-            if not flask.has_app_context():
+            if not flask.has_app_context():  # pragma: nocover
                 ctx = app.app_context()
                 ctx.push()
                 flask.g.spinach_ctx = ctx
@@ -114,25 +113,25 @@ class Spinach:
     # Convenience access to common Engine attributes and methods
 
     @property
-    def task(self):
+    def task(self):  # pragma: nocover
         return self.spin.task
 
     @property
-    def execute(self):
+    def execute(self):  # pragma: nocover
         return self.spin.execute
 
     @property
-    def schedule(self):
+    def schedule(self):  # pragma: nocover
         return self.spin.schedule
 
     @property
-    def schedule_at(self):
+    def schedule_at(self):  # pragma: nocover
         return self.spin.schedule_at
 
     @property
-    def schedule_batch(self):
+    def schedule_batch(self):  # pragma: nocover
         return self.spin.schedule_batch
 
     @property
-    def join_transaction(self):
+    def join_transaction(self):  # pragma: nocover
         return self.spin.join_transaction

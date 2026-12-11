@@ -70,10 +70,6 @@ class MemoryBroker(Broker):
 
                 job = self._get_next_future_job()
 
-            if num_jobs_moved < 0:
-                # At least one job got enqueued so the flag must be set
-                self._something_happened.set()
-
         # Create jobs from due periodic tasks
         self._scheduler.run(blocking=False)
 

@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 
@@ -39,6 +40,38 @@ def test_async():
         assert len(q._items) == 0
         assert len(q._putters) == 0
         assert len(q._getters) == 0
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
+def test_put_sync_waits_for_put_future(monkeypatch):
+    q = Queuey(1)
+    put_future = Mock()
+    monkeypatch.setattr(q, '_put_noblock', Mock(return_value=put_future))
+
+    q.put_sync(1)
+
+    put_future.result.assert_called_once_with()
+
+
+def test_put_async_blocks_when_full():
+    q = Queuey(1)
+
+    async def scenario():
+        await q.put_async(1)
+        put_task = asyncio.create_task(q.put_async(2))
+        await asyncio.sleep(0)
+        assert not put_task.done()
+        item = await q.get_async()
+        await put_task
+        return item
+
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        assert loop.run_until_complete(scenario()) == 1
+        assert loop.run_until_complete(q.get_async()) == 2
     finally:
         asyncio.set_event_loop(None)
         loop.close()

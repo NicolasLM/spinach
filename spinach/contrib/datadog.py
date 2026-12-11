@@ -14,7 +14,7 @@ def register_datadog(tracer=None, namespace: Optional[str]=None,
     :param service: Datadog service associated with the trace, defaults to
            `spinach`
     """
-    if tracer is None:
+    if tracer is None:  # pragma: nocover
         from ddtrace import tracer
 
     @signals.job_started.connect_via(namespace)
@@ -52,11 +52,11 @@ def register_datadog_if_module_patched(module: str, *args, **kwargs) -> bool:
     :return: boolean telling if the integration was registered
     """
     try:
-        from ddtrace.monkey import get_patched_modules
+        from ddtrace._monkey import _get_patched_modules
     except ImportError:
         return False
 
-    if module not in get_patched_modules():
+    if module not in _get_patched_modules():
         return False
 
     register_datadog(*args, **kwargs)

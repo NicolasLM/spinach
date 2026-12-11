@@ -1,3 +1,4 @@
+import contextlib
 import json
 from logging import getLogger
 from os import path
@@ -9,7 +10,7 @@ import uuid
 from redis import StrictRedis, ConnectionError, TimeoutError
 try:  # Redis < 4.1.0
     from redis.client import Script
-except ImportError:  # Redis >= 4.1.0
+except ImportError:  # pragma: nocover -- Redis >= 4.1.0
     from redis.commands.core import Script
 
 from ..brokers.base import Broker, generate_idempotency_token
@@ -371,15 +372,13 @@ recommended_socket_opts = {
     'socket_timeout': 60,
     'socket_connect_timeout': 15
 }
-try:
+# Some non-Linux OS do not have the proper attribute in the socket module
+# for TCP Keepalive
+with contextlib.suppress(AttributeError):
     # These are the values used by Redis itself by default
     recommended_socket_opts['socket_keepalive_options'] = {
         socket.TCP_KEEPIDLE: 300,   # Send probes after 300s of inactivity
         socket.TCP_KEEPINTVL: 100,  # Send probes every 100s
         socket.TCP_KEEPCNT: 3       # Send 3 probes before closing
     }
-    recommended_socket_opts['socket_keepalive'] = True
-except AttributeError:  # pragma: no cover
-    # Some non-Linux OS do not have the proper attribute in the socket module
-    # for TCP Keepalive
-    pass
+    recommended_socket_opts['socket_keepalive'] = True  # pragma: nocover

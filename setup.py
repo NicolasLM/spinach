@@ -56,7 +56,8 @@ setup(
             'pytest-threadleak',
             'pycodestyle',
             'flask',
-            'django'
+            'django',
+            'sentry-sdk>=2.0,<3'
         ],
         # psycopg 3.3 requires Python 3.10. Older interpreters keep 3.2.
         'postgres': [

@@ -35,6 +35,29 @@ def test_flask_extension(app):
     assert result.output == 'Hello from a task\n'
 
 
+def test_flask_extension_failed(app):
+    spinach = Spinach(app)
+
+    @spinach.task(name='go_kaboom')
+    def go_kaboom():
+        msg = 'Task failed successfully'
+        print(msg)
+        raise RuntimeError(msg)
+
+    @app.route('/')
+    def home():
+        spinach.schedule('go_kaboom')
+        return 'Hello from HTTP'
+
+    client = app.test_client()
+    response = client.get('/')
+    assert response.status_code == 200
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(args=['spinach', '--stop-when-queue-empty'])
+    assert result.output == 'Task failed successfully\n'
+
+
 def test_flask_extension_app_factory(app):
     spinach = Spinach()
     tasks = Tasks()

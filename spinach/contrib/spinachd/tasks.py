@@ -23,7 +23,7 @@ def _get_connection():
     if DJANGO_VERSION >= (6, 1):
         return mail.mailers[SPINACH_MAILER]
     # Django < 6.1
-    return mail.get_connection(SPINACH_ACTUAL_EMAIL_BACKEND)
+    return mail.get_connection(SPINACH_ACTUAL_EMAIL_BACKEND)  # pragma: nocover
 
 
 @tasks.task(name='spinachd:send_emails')

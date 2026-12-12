@@ -57,7 +57,8 @@ setup(
             'pycodestyle',
             'flask',
             'django',
-            'sentry-sdk>=2.0,<3'
+            'sentry-sdk>=2.0,<3',
+            'ddtrace; platform_python_implementation == "CPython"'
         ],
         # psycopg 3.3 requires Python 3.10. Older interpreters keep 3.2.
         'postgres': [
